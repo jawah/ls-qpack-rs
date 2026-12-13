@@ -48,6 +48,10 @@ pub enum DecoderErrorKind {
     InvalidHeader,
     /// The encoded or cumulative decoded field section exceeds its limit.
     FieldSectionTooLarge,
+    /// The stream ID exceeds QUIC's 62-bit range.
+    InvalidStreamId,
+    /// The native decoder could not cancel the stream.
+    CancelFailed,
 }
 
 /// Error during decoding operations.
@@ -214,10 +218,32 @@ impl Decoder {
         self.inner.as_mut().feed_encoder_data(data.as_ref())
     }
 
+    /// Abandons a reset or unread stream and discards any pending headers.
+    ///
+    /// Call once when abandoning a stream, even if its headers never arrived.
+    /// Send the returned bytes in order on the QPACK decoder stream. If a
+    /// blocked section finished during [`Self::feed`] and was never collected,
+    /// its Section Acknowledgment precedes the Stream Cancellation. A decoder
+    /// with zero dynamic table capacity returns an empty buffer.
+    ///
+    /// After success, [`Self::unblocked`] returns `None` for this stream.
+    /// Stream IDs must fit in 62 bits.
+    ///
+    /// ```
+    /// use ls_qpack_rs::{decoder::Decoder, StreamId};
+    ///
+    /// let mut decoder = Decoder::new(4096, 1);
+    /// let instructions = decoder.cancel_stream(StreamId::new(4)).unwrap();
+    /// assert_eq!(&*instructions, &[0x44]);
+    /// ```
+    pub fn cancel_stream(&mut self, stream_id: StreamId) -> Result<Box<[u8]>, DecoderError> {
+        self.inner.as_mut().cancel_stream(stream_id)
+    }
+
     /// Checks whether a header block for a `StreamId` has become unblocked.
     ///
     /// # Returns
-    ///   * `None` if the `StreamId` has never been fed.
+    ///   * `None` if no block is pending, including after cancellation.
     ///   * `Some` if the `StreamId` produced an [`DecoderOutput`].
     pub fn unblocked(
         &mut self,
@@ -358,6 +384,59 @@ impl InnerDecoder {
         } else {
             Err(DecoderError::new(DecoderErrorKind::FeedFailed))
         }
+    }
+
+    fn cancel_stream(self: Pin<&mut Self>, stream_id: StreamId) -> Result<Box<[u8]>, DecoderError> {
+        if stream_id.value() >= 1 << 62 {
+            return Err(DecoderError::new(DecoderErrorKind::InvalidStreamId));
+        }
+
+        // A 62-bit stream ID needs up to nine continuation bytes after the
+        // six-bit prefix. LSQPACK_LONGEST_CANCEL only provides six bytes.
+        let mut cancel = [0; 10];
+        // SAFETY: Neither the decoder nor any pinned context is moved.
+        let this = unsafe { self.get_unchecked_mut() };
+        let len = match this.header_blocks.get_mut(&stream_id) {
+            Some(ctx) if ctx.as_ref().is_blocked() => {
+                // SAFETY: C still holds this pinned context. Keep it in the
+                // map until C confirms it has released the reference.
+                let len = unsafe {
+                    ls_qpack_rs_sys::lsqpack_dec_cancel_stream(
+                        &mut this.decoder,
+                        ctx.as_mut().as_mut_ptr().cast(),
+                        cancel.as_mut_ptr(),
+                        cancel.len(),
+                    )
+                };
+                if len <= 0 {
+                    return Err(DecoderError::new(DecoderErrorKind::CancelFailed));
+                }
+                len as usize
+            }
+            _ => {
+                // SAFETY: No active C context remains. The initialized decoder
+                // can emit a cancellation by ID into the supplied buffer.
+                let len = unsafe {
+                    ls_qpack_rs_sys::lsqpack_dec_cancel_stream_id(
+                        &mut this.decoder,
+                        stream_id.value(),
+                        cancel.as_mut_ptr(),
+                        cancel.len(),
+                    )
+                };
+                usize::try_from(len)
+                    .map_err(|_| DecoderError::new(DecoderErrorKind::CancelFailed))?
+            }
+        };
+
+        let cancel = &cancel[..len];
+        if let Some(ctx) = this.header_blocks.remove(&stream_id) {
+            let ack = ctx.as_ref().pending_ack();
+            if !ack.is_empty() {
+                return Ok([ack, cancel].concat().into_boxed_slice());
+            }
+        }
+        Ok(cancel.into())
     }
 
     fn process_decoded_data(
@@ -544,6 +623,10 @@ mod callbacks {
 
         pub(super) fn is_blocked(self: Pin<&Self>) -> bool {
             self.blocked
+        }
+
+        pub(super) fn pending_ack(self: Pin<&Self>) -> &[u8] {
+            self.get_ref().stream_data.data()
         }
 
         pub(super) fn is_error(self: Pin<&Self>) -> bool {
@@ -782,6 +865,8 @@ impl Display for DecoderError {
             DecoderErrorKind::FieldSectionTooLarge => {
                 write!(f, "QPACK field section exceeds the configured limit")
             }
+            DecoderErrorKind::InvalidStreamId => write!(f, "stream ID exceeds 62 bits"),
+            DecoderErrorKind::CancelFailed => write!(f, "failed to cancel QPACK stream"),
         }
     }
 }
@@ -792,6 +877,104 @@ impl std::error::Error for DecoderError {}
 mod tests {
     use super::*;
     use crate::encoder::Encoder;
+
+    #[test]
+    fn cancel_blocked_stream_frees_both_peers_slots() {
+        let mut encoder = Encoder::new();
+        let mut decoder = Decoder::new(4096, 1);
+        decoder
+            .feed(encoder.configure(4096, 4096, 1).unwrap())
+            .unwrap();
+
+        let field = ("x-test", "example");
+        let id = StreamId::new((1 << 62) - 4);
+        let first = encoder.encode_all(id, [field; 2]).unwrap();
+        assert!(decoder.decode(id, first.header()).unwrap().is_blocked());
+        let cancel = decoder.cancel_stream(id).unwrap();
+        assert_eq!(cancel.len(), 10);
+        assert_eq!(cancel[0], 0x7f);
+        assert!(decoder.unblocked(id).is_none());
+        encoder.feed(cancel).unwrap();
+
+        // The insertion is still in flight. A different stream can now use
+        // the one allowed blocked slot and reference that same entry.
+        let next = StreamId::new(4);
+        let second = encoder.encode_all(next, [field]).unwrap();
+        assert!(decoder.decode(next, second.header()).unwrap().is_blocked());
+        decoder.feed(first.stream()).unwrap();
+        decoder.feed(second.stream()).unwrap();
+        assert!(decoder.unblocked(id).is_none());
+        let decoded = decoder.unblocked(next).unwrap().unwrap().take().unwrap();
+        assert_eq!(decoded.headers()[0].value(), field.1);
+        encoder.feed(decoded.stream()).unwrap();
+    }
+
+    #[test]
+    fn cancellation_only_releases_the_selected_block() {
+        let mut decoder = Decoder::with_max_field_section_size(4096, 2, 128);
+        let mut encoder = Encoder::new();
+        decoder
+            .feed(encoder.configure(4096, 4096, 2).unwrap())
+            .unwrap();
+        let keep = StreamId::new(0);
+        let cancel = StreamId::new(4);
+        let field = ("x-test", "example");
+        let first = encoder.encode_all(keep, [field; 2]).unwrap();
+        let second = encoder.encode_all(cancel, [field]).unwrap();
+        assert!(decoder.decode(keep, first.header()).unwrap().is_blocked());
+        assert!(decoder
+            .decode(cancel, second.header())
+            .unwrap()
+            .is_blocked());
+
+        encoder
+            .feed(decoder.cancel_stream(cancel).unwrap())
+            .unwrap();
+        assert!(decoder.unblocked(keep).unwrap().unwrap().is_blocked());
+        decoder.feed(first.stream()).unwrap();
+        decoder.feed(second.stream()).unwrap();
+        assert!(decoder.unblocked(cancel).is_none());
+        let decoded = decoder.unblocked(keep).unwrap().unwrap().take().unwrap();
+        assert_eq!(decoded.headers().len(), 2);
+        encoder.feed(decoded.stream()).unwrap();
+    }
+
+    #[test]
+    fn cancel_after_unblocking_sends_pending_ack_first() {
+        let mut encoder = Encoder::new();
+        let mut decoder = Decoder::new(4096, 1);
+        decoder
+            .feed(encoder.configure(4096, 4096, 1).unwrap())
+            .unwrap();
+        let id = StreamId::new(4);
+        let block = encoder.encode_all(id, [("x-test", "example"); 2]).unwrap();
+        assert!(decoder.decode(id, block.header()).unwrap().is_blocked());
+        decoder.feed(block.stream()).unwrap();
+
+        let instructions = decoder.cancel_stream(id).unwrap();
+        assert_eq!(&*instructions, &[0x84, 0x44]);
+        assert!(decoder.unblocked(id).is_none());
+        encoder.feed(instructions).unwrap();
+    }
+
+    #[test]
+    fn cancel_without_a_pending_block_uses_stream_id_and_capacity() {
+        let mut decoder = Decoder::new(4096, 0);
+        assert_eq!(&*decoder.cancel_stream(0.into()).unwrap(), &[0x40]);
+        assert_eq!(&*decoder.cancel_stream(64.into()).unwrap(), &[0x7f, 1]);
+        let max_id = StreamId::new((1 << 62) - 1);
+        let cancel = decoder.cancel_stream(max_id).unwrap();
+        assert_eq!(cancel.len(), 10);
+        assert_eq!(cancel[0], 0x7f);
+        assert!(Decoder::new(0, 0).cancel_stream(max_id).unwrap().is_empty());
+        assert_eq!(
+            decoder
+                .cancel_stream(StreamId::new(1 << 62))
+                .unwrap_err()
+                .kind(),
+            DecoderErrorKind::InvalidStreamId
+        );
+    }
 
     /// Basic round-trip: encode headers with static table, then decode them.
     #[test]
