@@ -66,13 +66,38 @@ impl DecoderError {
     }
 }
 
+// A section acknowledgement is at most ten bytes, even for a 62-bit stream ID.
+#[derive(Default)]
+struct HeaderAck {
+    bytes: [u8; ls_qpack_rs_sys::LSQPACK_LONGEST_HEADER_ACK as usize],
+    len: usize,
+}
+
+impl HeaderAck {
+    fn output_buffer() -> Self {
+        let mut ack = Self::default();
+        ack.len = ack.bytes.len();
+        ack
+    }
+
+    fn data(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+impl Debug for HeaderAck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.data().fmt(f)
+    }
+}
+
 /// The result of the decoding operation.
 ///
 /// This is the result of [`Decoder::decode`] when decoding completes successfully.
 #[derive(Debug)]
 pub struct BuffersDecoded {
     headers: Vec<Header>,
-    stream: Box<[u8]>,
+    stream: HeaderAck,
 }
 
 impl BuffersDecoded {
@@ -83,7 +108,7 @@ impl BuffersDecoded {
 
     /// The buffer of the stream data for the encoder.
     pub fn stream(&self) -> &[u8] {
-        &self.stream
+        self.stream.data()
     }
 }
 
@@ -262,34 +287,24 @@ impl InnerDecoder {
         {
             return Err(DecoderError::new(DecoderErrorKind::FieldSectionTooLarge));
         }
-        let mut hblock_ctx = callbacks::HeaderBlockCtx::new(
-            &mut this.decoder,
-            data.to_vec().into_boxed_slice(),
-            this.max_field_section_size,
-        );
+        let mut hblock_ctx =
+            callbacks::HeaderBlockCtx::new(&mut this.decoder, this.max_field_section_size);
+        let mut cursor_after = data.as_ptr();
+        let mut ack = HeaderAck::output_buffer();
 
-        let encoded_cursor = hblock_ctx.as_ref().encoded_cursor();
-        let encoded_cursor_len = encoded_cursor.len();
-        let header_block_len = encoded_cursor.len();
-        let mut cursor_after = encoded_cursor.as_ptr();
-
-        let mut buffer = vec![0; ls_qpack_rs_sys::LSQPACK_LONGEST_SDTC as usize];
-        let mut sdtc_buffer_size = buffer.len();
-
-        // SAFETY: `this.decoder` is initialized (via `lsqpack_dec_init` in `new()`).
-        // `hblock_ctx` is a valid pinned allocation cast to `*mut c_void` as the C
-        // library's opaque context. `cursor_after` points into `hblock_ctx.encoded_data`.
-        // `buffer` is a freshly allocated Vec with `LSQPACK_LONGEST_SDTC` bytes of space.
+        // SAFETY: ls-qpack consumes this slice synchronously. If blocked it
+        // retains the pinned context and expects a fresh slice on the next
+        // header_read call. The ACK buffer is valid for this call only.
         let result = unsafe {
             ls_qpack_rs_sys::lsqpack_dec_header_in(
                 &mut this.decoder,
-                hblock_ctx.as_mut().as_mut_ptr() as *mut libc::c_void,
+                hblock_ctx.as_mut().as_mut_ptr().cast(),
                 stream_id.value(),
-                header_block_len,
+                data.len(),
                 &mut cursor_after,
-                encoded_cursor_len,
-                buffer.as_mut_ptr(),
-                &mut sdtc_buffer_size,
+                data.len(),
+                ack.bytes.as_mut_ptr(),
+                &mut ack.len,
             )
         };
 
@@ -303,24 +318,17 @@ impl InnerDecoder {
                 let hblock_ctx = unsafe { Pin::into_inner_unchecked(hblock_ctx) };
                 let (headers, _) = hblock_ctx.into_decoded();
 
-                buffer.truncate(sdtc_buffer_size);
                 Ok(DecoderOutput::Done(BuffersDecoded {
                     headers,
-                    stream: buffer.into_boxed_slice(),
+                    stream: ack,
                 }))
             }
 
             ls_qpack_rs_sys::lsqpack_read_header_status_LQRHS_BLOCKED
             | ls_qpack_rs_sys::lsqpack_read_header_status_LQRHS_NEED => {
-                // SAFETY: Both `cursor_after` and the base pointer come from the same
-                // allocation (`hblock_ctx.encoded_data`). `cursor_after` was advanced by
-                // the C library and is guaranteed to be >= the base pointer.
-                let offset = unsafe {
-                    cursor_after.offset_from(hblock_ctx.as_ref().encoded_cursor().as_ptr())
-                };
-
-                hblock_ctx.as_mut().advance_cursor(offset as usize);
-                hblock_ctx.as_mut().set_blocked(true);
+                // SAFETY: ls-qpack advances the input pointer within data.
+                let consumed = unsafe { cursor_after.offset_from(data.as_ptr()) } as usize;
+                hblock_ctx.as_mut().retain_input(&data[consumed..]);
                 this.header_blocks.insert(stream_id, hblock_ctx);
 
                 Ok(DecoderOutput::BlockedStream)
@@ -380,7 +388,7 @@ impl InnerDecoder {
                 let (headers, stream_data) = hdbk.into_decoded();
                 Some(Ok(DecoderOutput::Done(BuffersDecoded {
                     headers,
-                    stream: stream_data.into_boxed_slice(),
+                    stream: stream_data,
                 })))
             }
 
@@ -422,8 +430,9 @@ const _: () = {
 
 mod callbacks {
     use super::DecoderErrorKind;
+    use super::HeaderAck;
+    use crate::header::HeaderBuffer;
     use crate::Header;
-    use std::ffi::c_char;
     use std::marker::PhantomPinned;
     use std::pin::Pin;
 
@@ -439,13 +448,13 @@ mod callbacks {
         decoder: *mut ls_qpack_rs_sys::lsqpack_dec,
         encoded_data: Box<[u8]>,
         encoded_data_offset: usize,
-        decoding_buffer: Vec<u8>,
+        decoding_buffer: HeaderBuffer,
         header: ls_qpack_rs_sys::lsxpack_header,
         blocked: bool,
         error: Option<DecoderErrorKind>,
         max_field_section_size: Option<usize>,
         field_section_size: usize,
-        stream_data: Vec<u8>,
+        stream_data: HeaderAck,
         decoded_headers: Vec<Header>,
         _marker: PhantomPinned,
     }
@@ -453,17 +462,16 @@ mod callbacks {
     impl HeaderBlockCtx {
         pub(super) fn new(
             decoder: *mut ls_qpack_rs_sys::lsqpack_dec,
-            encoded_data: Box<[u8]>,
             max_field_section_size: Option<usize>,
         ) -> Pin<Box<Self>> {
             debug_assert!(!decoder.is_null());
 
             Box::pin(Self {
                 decoder,
-                encoded_data,
+                encoded_data: Box::default(),
                 encoded_data_offset: 0,
-                decoding_buffer: Vec::new(),
-                stream_data: Vec::new(),
+                decoding_buffer: HeaderBuffer::default(),
+                stream_data: HeaderAck::default(),
                 header: Default::default(),
                 blocked: false,
                 error: None,
@@ -483,8 +491,14 @@ mod callbacks {
             self.as_mut().get_unchecked_mut()
         }
 
-        pub(super) fn encoded_cursor(self: Pin<&Self>) -> &[u8] {
-            debug_assert!(self.encoded_data_offset < self.encoded_data.len());
+        pub(super) fn retain_input(self: Pin<&mut Self>, unread: &[u8]) {
+            // SAFETY: No C pointer refers to this newly allocated slice.
+            let this = unsafe { self.get_unchecked_mut() };
+            this.encoded_data = unread.into();
+            this.blocked = true;
+        }
+
+        fn encoded_cursor(self: Pin<&Self>) -> &[u8] {
             &self.get_ref().encoded_data[self.encoded_data_offset..]
         }
 
@@ -501,8 +515,8 @@ mod callbacks {
             this.blocked = blocked;
         }
 
-        pub(super) fn set_stream_data(self: Pin<&mut Self>, data: Vec<u8>) {
-            // SAFETY: `stream_data` is an owned Vec — not address-sensitive.
+        fn set_stream_data(self: Pin<&mut Self>, data: HeaderAck) {
+            // SAFETY: `stream_data` is an owned acknowledgement — not address-sensitive.
             let this = unsafe { self.get_unchecked_mut() };
             this.stream_data = data;
         }
@@ -538,7 +552,7 @@ mod callbacks {
 
         // Only called after decoding is complete and the context is unpinned:
         // the C decoder no longer retains pointers into this allocation.
-        pub(super) fn into_decoded(self) -> (Vec<Header>, Vec<u8>) {
+        pub(super) fn into_decoded(self) -> (Vec<Header>, HeaderAck) {
             (self.decoded_headers, self.stream_data)
         }
 
@@ -572,21 +586,13 @@ mod callbacks {
             this.header = Default::default()
         }
 
-        fn resize_header(self: Pin<&mut Self>, space: u16) {
-            // SAFETY: We modify `decoding_buffer` (an owned Vec) and `header` (a plain C
-            // struct). Neither is address-sensitive. After resize, we update `header.buf`
-            // to point to the new buffer allocation.
+        fn resize_header(self: Pin<&mut Self>, space: u16) -> *mut ls_qpack_rs_sys::lsxpack_header {
+            // SAFETY: The pinned context keeps the inline storage stable. Each
+            // prepare call replaces both pointers before C resumes writing.
             let this = unsafe { self.get_unchecked_mut() };
-            this.decoding_buffer
-                .resize(space as usize, Default::default());
-
-            this.header.buf = this.decoding_buffer.as_mut_ptr() as *mut c_char;
-            this.header.val_len = space;
-        }
-
-        fn header_mut(self: Pin<&mut Self>) -> &mut ls_qpack_rs_sys::lsxpack_header {
-            // SAFETY: `header` is a plain C struct — not address-sensitive.
-            let this = unsafe { self.get_unchecked_mut() };
+            let buffer = this.decoding_buffer.prepare(space);
+            this.header.buf = buffer.as_mut_ptr().cast();
+            this.header.val_len = buffer.len() as u16;
             &mut this.header
         }
 
@@ -614,19 +620,16 @@ mod callbacks {
             // A single field's scratch is bounded by MAX_SPACE in the prepare
             // callback. Do not retain it until its actual decoded size fits.
             let header = Header::with_buffer(
-                std::mem::take(&mut this.decoding_buffer).into_boxed_slice(),
-                this.header.name_offset as usize,
-                this.header.name_len as usize,
-                this.header.val_offset as usize,
-                this.header.val_len as usize,
+                std::mem::take(&mut this.decoding_buffer),
+                this.header.name_offset,
+                this.header.name_len,
+                this.header.val_offset,
+                this.header.val_len,
             )
             .map_err(|_| DecoderErrorKind::InvalidHeader)?;
 
             this.field_section_size = size;
             this.decoded_headers.push(header);
-
-            this.header = Default::default();
-
             Ok(())
         }
     }
@@ -655,27 +658,25 @@ mod callbacks {
         let encoded_cursor_len = encoded_cursor.len();
         let mut cursor_after = encoded_cursor.as_ptr();
 
-        let mut buffer = vec![0; ls_qpack_rs_sys::LSQPACK_LONGEST_SDTC as usize];
-        let mut sdtc_buffer_size = buffer.len();
+        let mut ack = HeaderAck::output_buffer();
 
         // SAFETY: `hblock_ctx.decoder` is the initialized C decoder. The hblock_ctx
         // pointer (cast to void) is valid and pinned. `cursor_after` points into the
-        // encoded data owned by hblock_ctx. `buffer` has LSQPACK_LONGEST_SDTC bytes.
+        // encoded data owned by hblock_ctx. `ack` has room for the longest ACK.
         let result = unsafe {
             ls_qpack_rs_sys::lsqpack_dec_header_read(
                 hblock_ctx.decoder,
                 hblock_ctx.as_mut().as_mut_ptr() as *mut libc::c_void,
                 &mut cursor_after,
                 encoded_cursor_len,
-                buffer.as_mut_ptr(),
-                &mut sdtc_buffer_size,
+                ack.bytes.as_mut_ptr(),
+                &mut ack.len,
             )
         };
 
         match result {
             ls_qpack_rs_sys::lsqpack_read_header_status_LQRHS_DONE => {
-                buffer.truncate(sdtc_buffer_size);
-                hblock_ctx.as_mut().set_stream_data(buffer);
+                hblock_ctx.as_mut().set_stream_data(ack);
             }
 
             ls_qpack_rs_sys::lsqpack_read_header_status_LQRHS_BLOCKED
@@ -735,8 +736,7 @@ mod callbacks {
             assert!(space > hblock_ctx.header.val_len);
         }
 
-        hblock_ctx.as_mut().resize_header(space);
-        hblock_ctx.as_mut().header_mut()
+        hblock_ctx.as_mut().resize_header(space)
     }
 
     extern "C" fn dhi_process_header(
@@ -1053,7 +1053,7 @@ mod tests {
 
         let done = DecoderOutput::Done(BuffersDecoded {
             headers: vec![],
-            stream: vec![].into_boxed_slice(),
+            stream: HeaderAck::default(),
         });
         assert!(!done.is_blocked());
         assert!(done.take().is_some());
@@ -1113,11 +1113,12 @@ mod tests {
     fn unblocked_headers_and_ack_outlive_decoder() {
         let mut decoder = Decoder::new(4096, 100);
         // A header block referencing an insertion which has not arrived yet.
-        let block = [0x02, 0x80, 0xd9, 0x10];
-        assert!(decoder
-            .decode(StreamId::new(0), block)
-            .unwrap()
-            .is_blocked());
+        let mut block = vec![0x02, 0x80, 0xd9, 0x10];
+        let id = StreamId::new((1 << 62) - 4);
+        assert!(decoder.decode(id, block.as_slice()).unwrap().is_blocked());
+        // The caller can immediately reuse its input, even on a blocked stream.
+        block.fill(0);
+        drop(block);
         let instructions = [
             0x3f, 0xe1, 0x01, 0xc6, 0x96, 0xd0, 0x7a, 0xbe, 0x94, 0x10, 0x94, 0xcb, 0x6d, 0x0a,
             0x08, 0x01, 0x7d, 0x40, 0x39, 0x71, 0x96, 0x6e, 0x32, 0xca, 0x98, 0xb4, 0x6f,
@@ -1125,13 +1126,13 @@ mod tests {
         for byte in instructions {
             decoder.feed([byte]).unwrap();
         }
-        let decoded = decoder
-            .unblocked(StreamId::new(0))
-            .unwrap()
+        let decoded = decoder.unblocked(id).unwrap().unwrap().take().unwrap();
+        assert!(decoder.unblocked(id).is_none());
+        let immediate = decoder
+            .decode(id, [0x02, 0x80, 0xd9, 0x10])
             .unwrap()
             .take()
             .unwrap();
-        assert!(decoder.unblocked(StreamId::new(0)).is_none());
         drop(decoder);
         assert_eq!(decoded.headers()[0].name(), ":status");
         assert_eq!(decoded.headers()[0].value(), "200");
@@ -1140,7 +1141,45 @@ mod tests {
             decoded.headers()[1].value(),
             "Mon, 22 Jul 2019 06:33:33 GMT"
         );
-        assert!(!decoded.stream().is_empty());
+        assert_eq!(decoded.stream().len(), 10);
+        assert_eq!(decoded.stream(), immediate.stream());
+    }
+
+    #[test]
+    fn inline_and_growing_fields_keep_their_contents() {
+        let mut decoder = Decoder::new(0, 0);
+        let mut encoder = Encoder::new();
+        for value in [
+            "Z".repeat(31),
+            "Z".repeat(32),
+            "a".repeat(8192),
+            "é".repeat(40),
+        ] {
+            let encoded = encoder
+                .encode_all(0.into(), [("x", value.as_str()), ("y", "")])
+                .unwrap();
+            let decoded = decoder
+                .decode(0.into(), encoded.header())
+                .unwrap()
+                .take()
+                .unwrap();
+            let field = decoded.headers()[0].clone();
+            assert_eq!(decoded.headers()[1].value(), "");
+            drop(decoded);
+            assert_eq!(field.name(), "x");
+            assert_eq!(field.value(), value);
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_utf8_in_inline_and_heap_fields() {
+        for len in [1, 40] {
+            // Literal name "x" followed by a non-Huffman string.
+            let mut block = vec![0, 0, 0x21, b'x', len];
+            block.resize(block.len() + usize::from(len), 0xff);
+            let error = Decoder::new(0, 0).decode(0.into(), block).unwrap_err();
+            assert_eq!(error.kind(), DecoderErrorKind::InvalidHeader);
+        }
     }
 
     #[test]

@@ -11,16 +11,66 @@ pub enum HeaderError {
     ValueInvalidUtf8,
 }
 
-/// QPACK Header.
-///
-/// A `Header` essentially is a pair composed by two strings. That is, a name and a value.
+// Keep short fields in the Header itself. The four u16 offsets and lengths
+// leave room for 32 inline bytes without increasing Header's size on 64-bit.
+const INLINE_SIZE: usize = 32;
+
+#[derive(Clone, Debug)]
+pub(crate) enum HeaderBuffer {
+    Inline([u8; INLINE_SIZE]),
+    Heap(Vec<u8>),
+}
+
+impl Default for HeaderBuffer {
+    fn default() -> Self {
+        Self::Inline([0; INLINE_SIZE])
+    }
+}
+
+impl HeaderBuffer {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Inline(bytes) => bytes,
+            Self::Heap(bytes) => bytes,
+        }
+    }
+
+    /// Keep the prefix when the decoder grows a partially written field.
+    pub(crate) fn prepare(&mut self, space: u16) -> &mut [u8] {
+        let space = usize::from(space);
+        match self {
+            Self::Inline(bytes) if space > INLINE_SIZE => {
+                let mut larger = Vec::with_capacity(space);
+                larger.extend_from_slice(bytes);
+                larger.resize(space, 0);
+                *self = Self::Heap(larger);
+            }
+            Self::Heap(bytes) => {
+                // ls-qpack estimates Huffman output at 1.5 times the input.
+                // Five-bit symbols can need 1.6 times. Grow by an eighth to
+                // cover that gap without retaining twice the field size.
+                let grown = bytes.len() + bytes.len() / 8;
+                let len = space.max(grown.min(u16::MAX as usize));
+                bytes.reserve_exact(len - bytes.len());
+                bytes.resize(len, 0);
+            }
+            Self::Inline(_) => {}
+        }
+        match self {
+            Self::Inline(bytes) => bytes,
+            Self::Heap(bytes) => bytes,
+        }
+    }
+}
+
+/// A QPACK field with an owned UTF-8 name and value.
 #[derive(Clone)]
 pub struct Header {
-    buffer: Box<[u8]>,
-    name_offset: usize,
-    name_len: usize,
-    value_offset: usize,
-    value_len: usize,
+    buffer: HeaderBuffer,
+    name_offset: u16,
+    name_len: u16,
+    value_offset: u16,
+    value_len: u16,
 }
 
 impl Header {
@@ -51,21 +101,21 @@ impl Header {
             return Err(HeaderError::ValueTooLong);
         }
 
-        let mut buffer = Vec::with_capacity(name.len() + value.len());
-        buffer.extend(name.as_bytes());
-        buffer.extend(value.as_bytes());
-
-        let name_offset = 0;
-        let name_len = name.len();
-        let value_offset = name.len();
-        let value_len = value.len();
-
+        let len = name.len() + value.len();
+        let buffer = if len <= INLINE_SIZE {
+            let mut data = [0; INLINE_SIZE];
+            data[..name.len()].copy_from_slice(name.as_bytes());
+            data[name.len()..len].copy_from_slice(value.as_bytes());
+            HeaderBuffer::Inline(data)
+        } else {
+            HeaderBuffer::Heap([name.as_bytes(), value.as_bytes()].concat())
+        };
         Ok(Self {
-            buffer: buffer.into_boxed_slice(),
-            name_offset,
-            name_len,
-            value_offset,
-            value_len,
+            buffer,
+            name_offset: 0,
+            name_len: name.len() as u16,
+            value_offset: name.len() as u16,
+            value_len: value.len() as u16,
         })
     }
 
@@ -75,8 +125,10 @@ impl Header {
         // UTF-8 validity is guaranteed at construction time: `new()` takes `AsRef<str>` and
         // `with_buffer()` validates with `std::str::from_utf8`. We use the checked version
         // here as a defense-in-depth measure, avoiding `unsafe`.
-        std::str::from_utf8(&self.buffer[self.name_offset..self.name_offset + self.name_len])
-            .expect("Header name must be valid UTF-8 (validated at construction)")
+        std::str::from_utf8(
+            &self.buffer.bytes()[self.name_offset as usize..][..self.name_len as usize],
+        )
+        .expect("Header name must be valid UTF-8 (validated at construction)")
     }
 
     /// Returns the `value` field.
@@ -85,35 +137,33 @@ impl Header {
         // UTF-8 validity is guaranteed at construction time: `new()` takes `AsRef<str>` and
         // `with_buffer()` validates with `std::str::from_utf8`. We use the checked version
         // here as a defense-in-depth measure, avoiding `unsafe`.
-        std::str::from_utf8(&self.buffer[self.value_offset..self.value_offset + self.value_len])
-            .expect("Header value must be valid UTF-8 (validated at construction)")
+        std::str::from_utf8(
+            &self.buffer.bytes()[self.value_offset as usize..][..self.value_len as usize],
+        )
+        .expect("Header value must be valid UTF-8 (validated at construction)")
     }
 
     pub(crate) fn with_buffer(
-        buffer: Box<[u8]>,
-        name_offset: usize,
-        name_len: usize,
-        value_offset: usize,
-        value_len: usize,
+        buffer: HeaderBuffer,
+        name_offset: i32,
+        name_len: u16,
+        value_offset: i32,
+        value_len: u16,
     ) -> Result<Self, HeaderError> {
-        if name_len > Self::MAX_LEN_NAME {
-            return Err(HeaderError::NameTooLong);
-        }
-
-        if value_len > Self::MAX_LEN_VALUE {
-            return Err(HeaderError::ValueTooLong);
-        }
-
-        if std::str::from_utf8(&buffer[name_offset..name_offset + name_len]).is_err() {
-            return Err(HeaderError::NameInvalidUtf8);
-        }
-
-        if std::str::from_utf8(&buffer[value_offset..value_offset + value_len]).is_err() {
-            return Err(HeaderError::ValueInvalidUtf8);
-        }
-
-        debug_assert!(name_offset < u16::MAX as usize);
-        debug_assert!(value_offset < u16::MAX as usize);
+        let name_offset = u16::try_from(name_offset).map_err(|_| HeaderError::NameTooLong)?;
+        let value_offset = u16::try_from(value_offset).map_err(|_| HeaderError::ValueTooLong)?;
+        let name_end = usize::from(name_offset) + usize::from(name_len);
+        let value_end = usize::from(value_offset) + usize::from(value_len);
+        let name = buffer
+            .bytes()
+            .get(name_offset as usize..name_end)
+            .ok_or(HeaderError::NameTooLong)?;
+        let value = buffer
+            .bytes()
+            .get(value_offset as usize..value_end)
+            .ok_or(HeaderError::ValueTooLong)?;
+        std::str::from_utf8(name).map_err(|_| HeaderError::NameInvalidUtf8)?;
+        std::str::from_utf8(value).map_err(|_| HeaderError::ValueInvalidUtf8)?;
 
         Ok(Self {
             buffer,
@@ -176,5 +226,24 @@ where
 
     fn as_header_pair(&self) -> Option<(&str, &str)> {
         Some((self.0.as_ref(), self.1.as_ref()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owned_headers_handle_inline_and_maximum_byte_lengths() {
+        for len in [16, 17, u16::MAX as usize] {
+            let name = "x".repeat(len);
+            let value = "y".repeat(len);
+            let Ok(header) = Header::new(&name, &value) else {
+                panic!("unexpected rejection at {len} bytes");
+            };
+            assert_eq!(header.name(), name);
+            assert_eq!(header.value(), value);
+            assert_eq!(matches!(header.buffer, HeaderBuffer::Inline(_)), len == 16);
+        }
     }
 }
