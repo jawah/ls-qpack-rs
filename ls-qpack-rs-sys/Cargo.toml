@@ -1,6 +1,6 @@
 [package]
 name = "ls-qpack-rs-sys"
-version = "0.3.3"
+version = "0.3.4"
 license = "MIT OR Apache-2.0"
 authors = ["Biagio Festa", "Ahmed Tahri"]
 edition = "2021"
@@ -11,8 +11,5 @@ readme = "../README.md"
 workspace = ".."
 
 [build-dependencies]
-bindgen = "0.72.1"
-cmake = "0.1.54"
-
-[dependencies]
-libc = "0.2.171"
+bindgen = "0.73.2"
+cmake = "0.1.58"

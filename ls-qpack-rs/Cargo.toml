@@ -1,6 +1,6 @@
 [package]
 name = "ls-qpack-rs"
-version = "0.3.3"
+version = "0.3.4"
 license = "MIT OR Apache-2.0"
 authors = ["Biagio Festa"]
 edition = "2021"
@@ -11,5 +11,5 @@ readme = "../README.md"
 workspace = ".."
 
 [dependencies]
-libc = "0.2.171"
-ls-qpack-rs-sys = { version = "0.3.3", path = "../ls-qpack-rs-sys" }
+libc = "0.2.191"
+ls-qpack-rs-sys = { version = "0.3.4", path = "../ls-qpack-rs-sys" }

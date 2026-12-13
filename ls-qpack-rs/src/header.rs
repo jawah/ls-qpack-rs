@@ -1,7 +1,6 @@
 // Copyright 2022 Biagio Festa
 
 use std::convert::TryFrom;
-use std::ffi::c_char;
 use std::fmt::Debug;
 
 /// Error during Header construction.
@@ -124,10 +123,6 @@ impl Header {
             value_len,
         })
     }
-
-    pub(crate) fn build_lsxpack_header(&mut self) -> LsxpackHeader<'_> {
-        LsxpackHeader::new(self)
-    }
 }
 
 impl Debug for Header {
@@ -149,6 +144,13 @@ impl Debug for Header {
 /// ```
 pub trait TryIntoHeader {
     fn try_into_header(self) -> Result<Header, HeaderError>;
+
+    /// Optionally borrow the same name and value without building an owned
+    /// header. The encoder checks their lengths before copying them.
+    /// Return `None` to use [`Self::try_into_header`] instead.
+    fn as_header_pair(&self) -> Option<(&str, &str)> {
+        None
+    }
 }
 
 impl<N, V> TryFrom<(N, V)> for Header
@@ -171,39 +173,8 @@ where
     fn try_into_header(self) -> Result<Header, HeaderError> {
         Header::new(self.0, self.1)
     }
-}
 
-pub(crate) struct LsxpackHeader<'a> {
-    header_sys: ls_qpack_rs_sys::lsxpack_header,
-    #[allow(unused)]
-    header_ref: &'a mut Header,
-}
-
-impl<'a> LsxpackHeader<'a> {
-    pub(crate) fn new(header: &'a mut Header) -> Self {
-        debug_assert!(header.name_offset < u16::MAX as usize);
-        debug_assert!(header.name_len < Header::MAX_LEN_NAME);
-        debug_assert!(header.value_offset < u16::MAX as usize);
-        debug_assert!(header.value_len < Header::MAX_LEN_VALUE);
-
-        let header_sys = ls_qpack_rs_sys::lsxpack_header {
-            buf: header.buffer.as_mut_ptr() as *mut c_char,
-            name_offset: header.name_offset as i32,
-            name_len: header.name_len as u16,
-            val_offset: header.value_offset as i32,
-            val_len: header.value_len as u16,
-            ..Default::default()
-        };
-
-        Self {
-            header_sys,
-            header_ref: header,
-        }
-    }
-}
-
-impl AsRef<ls_qpack_rs_sys::lsxpack_header> for LsxpackHeader<'_> {
-    fn as_ref(&self) -> &ls_qpack_rs_sys::lsxpack_header {
-        &self.header_sys
+    fn as_header_pair(&self) -> Option<(&str, &str)> {
+        Some((self.0.as_ref(), self.1.as_ref()))
     }
 }
