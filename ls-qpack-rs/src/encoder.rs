@@ -271,8 +271,8 @@ impl EncodingBlock<'_> {
 
     /// Encodes the header block.
     pub fn encode(self) -> Result<BuffersEncoded, EncoderError> {
-        // ls-qpack cannot cancel a block once it references the dynamic table.
-        // Start only after all fallible conversions and user iteration are done.
+        // Cancellation does not roll back dynamic table insertions. Validate
+        // all fields before starting the block so invalid input has no effects.
         let mut inner = self.encoder.inner.as_mut();
         inner.as_mut().start_header_block(self.stream_id)?;
         let result = inner
@@ -443,19 +443,11 @@ impl InnerEncoder {
     fn abort_header_block(self: Pin<&mut Self>) {
         // SAFETY: The encoder remains pinned and start_header_block succeeded.
         let this = unsafe { self.get_unchecked_mut() };
-        // SAFETY: If dynamic references prevent cancellation, close the block
-        // with the maximum prefix space documented in lsqpack.h. Keep any
-        // encoder instructions for the peer with the next successful block.
+        // SAFETY: Since ls-qpack 2.7.0 cancellation also covers dynamic blocks.
+        // The only failure means no block is active. Keep any instructions
+        // already produced for the peer with the next successful block.
         unsafe {
-            if ls_qpack_rs_sys::lsqpack_enc_cancel_header(&mut this.encoder) != 0 {
-                let mut prefix = [0; MAX_PREFIX_SIZE];
-                ls_qpack_rs_sys::lsqpack_enc_end_header(
-                    &mut this.encoder,
-                    prefix.as_mut_ptr(),
-                    prefix.len(),
-                    std::ptr::null_mut(),
-                );
-            }
+            ls_qpack_rs_sys::lsqpack_enc_cancel_header(&mut this.encoder);
         }
     }
 
@@ -774,13 +766,13 @@ mod tests {
     #[test]
     fn abort_after_dynamic_insertion_preserves_peer_instructions() {
         let mut encoder = Encoder::new();
-        let mut decoder = Decoder::new(4096, 2);
+        let mut decoder = Decoder::new(4096, 1);
         decoder
-            .feed(encoder.configure(4096, 4096, 2).unwrap())
+            .feed(encoder.configure(4096, 4096, 1).unwrap())
             .unwrap();
 
-        // Simulate a native failure after an insertion. The C library cannot
-        // cancel this block, and the next block may reference that insertion.
+        // Cancellation must leave the single blocked-stream slot available
+        // for the next block to reference the preserved insertion.
         let field = ("x-test", "example");
         let mut inner = encoder.inner.as_mut();
         inner.as_mut().start_header_block(0.into()).unwrap();
@@ -794,9 +786,14 @@ mod tests {
 
         let encoded = encoder.encode_all(4.into(), [field]).unwrap();
         assert!(!encoded.stream().is_empty());
+        assert!(decoder
+            .decode(4.into(), encoded.header())
+            .unwrap()
+            .is_blocked());
         decoder.feed(encoded.stream()).unwrap();
         let decoded = decoder
-            .decode(4.into(), encoded.header())
+            .unblocked(4.into())
+            .unwrap()
             .unwrap()
             .take()
             .unwrap();
